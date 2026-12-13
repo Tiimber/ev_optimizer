@@ -62,6 +62,8 @@ from .const import (
     CONF_PREFER_LATE_SLOTS,
     CONF_DEPARTURE_MARGIN,
     DEFAULT_DEPARTURE_MARGIN,
+    CONF_CATCH_UP_PRICE,
+    DEFAULT_CATCH_UP_PRICE,
     REFRESH_NEVER,
     REFRESH_30_MIN,
     REFRESH_1_HOUR,
@@ -426,6 +428,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         max=120,
                         step=15,
                         unit_of_measurement="min",
+                        mode=NumberSelectorMode.SLIDER,
+                    )
+                ),
+                vol.Optional(
+                    CONF_CATCH_UP_PRICE,
+                    default=defaults.get(CONF_CATCH_UP_PRICE, DEFAULT_CATCH_UP_PRICE),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=50,
+                        step=5,
+                        unit_of_measurement="%",
                         mode=NumberSelectorMode.SLIDER,
                     )
                 ),

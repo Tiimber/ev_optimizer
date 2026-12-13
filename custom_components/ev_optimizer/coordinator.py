@@ -64,6 +64,12 @@ from .const import (
     CONF_PREFER_LATE_SLOTS,
     CONF_DEPARTURE_MARGIN,
     DEFAULT_DEPARTURE_MARGIN,
+    CONF_CATCH_UP_PRICE,
+    DEFAULT_CATCH_UP_PRICE,
+    REPLAN_LOST_MINUTES,
+    CATCH_UP_LOST_MINUTES,
+    CATCH_UP_HEADROOM_SECONDS,
+    CATCH_UP_DECLINED_SECONDS,
     NOMINAL_VOLTAGE,
     DEFAULT_CURRENCY,
     DEFAULT_LOSS,
@@ -127,6 +133,7 @@ from time import perf_counter
 # Imports from helper modules
 from .image_generator import generate_report_image, generate_plan_image
 from .planner import (
+    catch_up_price_ok,
     generate_charging_plan,
     calculate_load_balancing,
     analyze_prices,
@@ -223,6 +230,11 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
         self._locked_plan = None
         self._locked_plan_soc = None  # SoC when plan was locked
 
+        # Charging time lost to house load, and catching it up.
+        # See _track_lost_time and _apply_catch_up.
+        self._locked_plan_target = None
+        self._reset_lost_time()
+
         # New Flag: Tracks if user explicitly moved the Next Session slider
         self.manual_override_active = False
 
@@ -317,6 +329,9 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
             "prefer_late_slots": bool(get_conf(CONF_PREFER_LATE_SLOTS, False)),
             "departure_margin_minutes": float(
                 get_conf(CONF_DEPARTURE_MARGIN, DEFAULT_DEPARTURE_MARGIN) or 0
+            ),
+            "catch_up_price_percent": float(
+                get_conf(CONF_CATCH_UP_PRICE, DEFAULT_CATCH_UP_PRICE) or 0
             ),
             # Off by default, and inert without a charger status sensor, so an
             # existing install behaves exactly as before.
@@ -843,7 +858,10 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
             # safety loop alive.
             degraded_reason = None
             try:
-                plan = await self._resolve_plan(data, _prev_sensor_soc)
+                plan = await self._resolve_plan(
+                    self._planning_data(data), _prev_sensor_soc
+                )
+                self._apply_catch_up(data, plan)
             except Exception as err:
                 degraded_reason = f"planning failed: {err}"
                 _LOGGER.exception(
@@ -865,6 +883,11 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
                 _LOGGER.exception("Car refresh handling failed; continuing")
 
             await self._apply_charger_control(data, plan)
+
+            try:
+                self._track_lost_time(data, plan)
+            except Exception:
+                _LOGGER.exception("Lost-time tracking failed; continuing")
 
             try:
                 self._record_session_data(data)
@@ -1974,6 +1997,210 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
                 self._add_log(f"Idle assist ended: {reason}")
         return False
 
+    def _reset_lost_time(self):
+        """Forget lost charging time: a new cable is a new session."""
+        self._lost_minutes = 0.0
+        self._session_lost_minutes = 0.0
+        self._session_behind = False
+        self._lost_time_last_tick = None
+        self._lost_time_day = None
+        self._delivered_kwh_since_report = 0.0
+        self._delivery_report_soc = None
+        self._catch_up_active = False
+        self._headroom_since = None
+        self._declined_since = None
+
+    def _estimated_soc(self) -> float:
+        """Best guess at the SoC now, for deciding what is left to charge.
+
+        While paused the virtual SoC follows the car's last report, which can
+        be hours old, so energy delivered before the pause goes missing. Adding
+        the measured delivery since that report puts it back. Never lower than
+        the virtual SoC.
+        """
+        if self._delivery_report_soc is None or self.car_capacity <= 0:
+            return self._virtual_soc
+        loss, _ = get_effective_charger_loss(self.config_settings, self.learning_state)
+        gained = (
+            self._delivered_kwh_since_report * (1.0 - loss / 100.0)
+            / self.car_capacity * 100.0
+        )
+        return min(100.0, max(self._virtual_soc, self._delivery_report_soc + gained))
+
+    def _planning_data(self, data: dict) -> dict:
+        """Inputs for the planner, with the SoC estimate once a session is behind.
+
+        Held just below the target: an estimate may shrink the plan, but only
+        the car's own report may declare it finished.
+        """
+        if not self._session_behind:
+            return data
+        soc = self._estimated_soc()
+        if self._locked_plan_target:
+            soc = min(soc, self._locked_plan_target - 1.0)
+        return {**data, "car_soc": max(soc, self._virtual_soc)}
+
+    def _car_declines(self, data: dict) -> bool:
+        """Current is on offer, but the car neither draws it nor asks for it."""
+        if self._last_applied_state != "charging" or self._last_applied_amps <= 0:
+            return False
+        power = self._read_charger_power_kw(data)
+        return (
+            power is not None
+            and power < MIN_POWER_SAMPLE_KW
+            and not self._car_is_requesting(data.get("charger_status"))
+        )
+
+    def _apply_catch_up(self, data: dict, plan: dict):
+        """Charge outside the plan when the session is behind and there is room.
+
+        The plan is made from prices alone and cannot know when the house will
+        leave room. On 2026-12-13 the charger was blocked in most of its planned
+        quarters, while 9-17 A stood free for over an hour in between, at
+        practically the same price, and the car left at 64 % instead of 80 %.
+
+        Only turns the plan's decision on. Load balancing, the safety cutoff and
+        the car limit apply to a catch-up exactly as to a planned slot.
+        """
+        now = datetime.now()
+        headroom = math.floor(data.get("max_available_current", 0)) >= MIN_CHARGE_AMPS
+        if not headroom:
+            self._headroom_since = None
+        elif self._headroom_since is None:
+            self._headroom_since = now
+
+        declined = False
+        if self._car_declines(data):
+            if self._declined_since is None:
+                self._declined_since = now
+            declined = (
+                now - self._declined_since
+            ).total_seconds() >= CATCH_UP_DECLINED_SECONDS
+        else:
+            self._declined_since = None
+        departure_day = str(plan.get("plan_departure_time") or "")[:10]
+        new_departure = bool(
+            departure_day and self._lost_time_day and departure_day != self._lost_time_day
+        )
+        self._lost_time_day = departure_day or self._lost_time_day
+        if declined or new_departure:
+            # Full, or left plugged in past its departure: nothing to catch up.
+            self._session_behind = False
+            self._session_lost_minutes = 0.0
+            self._lost_minutes = 0.0
+
+        target = float(plan.get("planned_target_soc", 0) or 0)
+        status_known = (
+            not self.conf_keys.get("charger_status")
+            or data.get("charger_status") is not None
+        )
+        wanted = (
+            self.config_settings.get("catch_up_price_percent", 0) > 0
+            and self._session_behind
+            and data.get("car_plugged", False)
+            and not plan.get("should_charge_now")
+            # An unreachable charger would only be sent failing commands.
+            and status_known
+            and self._estimated_soc() < target
+            and "Maintenance mode active" not in plan.get("charging_summary", "")
+            and catch_up_price_ok(
+                plan.get("charging_schedule") or [],
+                now,
+                self.config_settings["catch_up_price_percent"],
+                data.get(ENTITY_PRICE_EXTRA_FEE, 0.0) or 0.0,
+                data.get(ENTITY_PRICE_VAT, 0.0) or 0.0,
+            )
+        )
+        in_hold = self._safety_hold_until is not None and now < self._safety_hold_until
+        if wanted and self._catch_up_active:
+            # Ride out a single low reading; the cutoff decides when to stop.
+            active = not in_hold
+        else:
+            active = (
+                wanted
+                and not in_hold
+                and headroom
+                and (now - self._headroom_since).total_seconds()
+                >= CATCH_UP_HEADROOM_SECONDS
+            )
+
+        if active and not self._catch_up_active:
+            self._add_log(
+                f"Catching up: {self._session_lost_minutes:.0f} min lost to house "
+                "load, and there is room now at close to the planned price"
+            )
+        elif self._catch_up_active and not active:
+            self._add_log("Catch-up ended")
+            # What was delivered may have made the dearest slots unnecessary.
+            self._locked_plan = None
+            self._locked_plan_soc = None
+        self._catch_up_active = active
+        if active:
+            plan["should_charge_now"] = True
+        data["catch_up_active"] = active
+        data["session_behind"] = self._session_behind
+        data["session_lost_minutes"] = round(self._session_lost_minutes, 1)
+
+    def _track_lost_time(self, data: dict, plan: dict):
+        """Count planned charging time that house load took, and replan on it.
+
+        Measured in full-power minutes, so a slot throttled to half the planned
+        power counts as half lost, and charging faster than planned pays back.
+        Without a charger power or current sensor only full pauses count.
+        """
+        now = datetime.now()
+        previous, self._lost_time_last_tick = self._lost_time_last_tick, now
+        if not data.get("car_plugged", False):
+            return
+        if now - self._startup_time < timedelta(minutes=2):
+            return
+
+        if self._delivery_report_soc != self._last_sensor_soc:
+            self._delivery_report_soc = self._last_sensor_soc
+            self._delivered_kwh_since_report = 0.0
+        if previous is None:
+            return
+        # A gap this long is a stall, not a measurement.
+        minutes = min(max(0.0, (now - previous).total_seconds() / 60.0), 2.0)
+
+        power = self._read_charger_power_kw(data)
+        if power is not None and power >= MIN_POWER_SAMPLE_KW:
+            self._delivered_kwh_since_report += power * minutes / 60.0
+
+        if (
+            not plan.get("should_charge_now")
+            or self._catch_up_active
+            or not plan.get("charging_schedule")
+            or "Maintenance mode active" in plan.get("charging_summary", "")
+        ):
+            return
+        self._locked_plan_target = float(plan.get("planned_target_soc", 0) or 0)
+
+        charging = self._last_applied_state == "charging" and self._last_applied_amps > 0
+        planned_kw = float(plan.get("charge_power_kw", 0) or 0)
+        if not charging:
+            lost = minutes
+        elif power is None or planned_kw <= 0 or self._car_declines(data):
+            lost = 0.0
+        else:
+            lost = minutes * (1.0 - power / planned_kw)
+
+        self._lost_minutes = max(0.0, self._lost_minutes + lost)
+        self._session_lost_minutes = max(0.0, self._session_lost_minutes + lost)
+        if self._session_lost_minutes >= CATCH_UP_LOST_MINUTES:
+            # Stays set for the session: a night that has been blocked once is
+            # likely to be again, so room is used while it is there.
+            self._session_behind = True
+
+        if self._lost_minutes >= REPLAN_LOST_MINUTES and self._locked_plan is not None:
+            self._add_log(
+                f"Replanning: {self._lost_minutes:.0f} min of planned charging lost "
+                f"to house load (estimated SoC {self._estimated_soc():.0f}%)"
+            )
+            self._lost_minutes = 0.0
+            self._locked_plan = None
+            self._locked_plan_soc = None
+
     async def _apply_charger_control(self, data: dict, plan: dict):
         if datetime.now() - self._startup_time < timedelta(minutes=2):
             return
@@ -2060,6 +2287,8 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
                         should_charge = False
                 else:
                     self._cutoff_pending_since = None
+                    # Waiting between slots is not time lost to house load.
+                    self._last_overload_check_time = None
             else:
                 # Reset the overload check timer when not in overload state
                 self._cutoff_pending_since = None
@@ -2487,6 +2716,9 @@ class EVSmartChargerCoordinator(DataUpdateCoordinator):
             # Clear locked plan for new session
             self._locked_plan = None
             self._locked_plan_soc = None
+
+            self._locked_plan_target = None
+            self._reset_lost_time()
 
             self._reset_session_savings()
 

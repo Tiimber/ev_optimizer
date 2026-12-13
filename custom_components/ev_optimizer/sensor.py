@@ -93,6 +93,9 @@ class EVSmartChargerStatusSensor(EVSmartChargerBaseSensor):
             "charger_status": data.get("charger_status"),
             "idle_assist_active": bool(data.get("idle_assist_active")),
             "charger_reading_stale": bool(data.get("charger_reading_stale")),
+            "catch_up_active": bool(data.get("catch_up_active")),
+            "session_behind": bool(data.get("session_behind")),
+            "session_lost_minutes": data.get("session_lost_minutes"),
         }
 
 class EVMaxAvailableCurrentSensor(EVSmartChargerBaseSensor):

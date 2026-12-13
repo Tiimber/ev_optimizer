@@ -78,6 +78,24 @@ CONF_PREFER_LATE_SLOTS = "prefer_late_slots"
 CONF_DEPARTURE_MARGIN = "departure_margin_minutes"
 DEFAULT_DEPARTURE_MARGIN = 0
 
+# CONF_CATCH_UP_PRICE: once house load has cost the session charging time, also
+#   charge outside the planned slots whenever there is room under the fuse, as
+#   long as the price is at most this many percent above the average of the
+#   planned slots. 0 (the default) keeps charging strictly to the plan.
+CONF_CATCH_UP_PRICE = "catch_up_price_percent"
+DEFAULT_CATCH_UP_PRICE = 0
+
+# Lost charging time, in full-power minutes, that makes a locked plan worth
+# recalculating, and that marks a session as behind (which arms catch-up).
+REPLAN_LOST_MINUTES = 15
+CATCH_UP_LOST_MINUTES = 5
+# Free capacity must last this long before a catch-up starts, so a gap between
+# two compressor cycles does not turn into a start/stop on the driver's phone.
+CATCH_UP_HEADROOM_SECONDS = 60
+# A car that draws nothing for this long while offered current does not want
+# any: it is full, or at its own limit. The session is then not behind.
+CATCH_UP_DECLINED_SECONDS = 300
+
 # Optional: a sensor reporting the charger's own session state (Zaptec's
 # "charger mode", or the equivalent on another wallbox). It is the only way to
 # see the car *asking* for a session, which is what a plugged-in car does when

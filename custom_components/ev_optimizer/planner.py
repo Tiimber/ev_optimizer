@@ -233,6 +233,44 @@ def select_charging_slots(
     )[:slots_needed]
 
 
+def catch_up_price_ok(
+    schedule: list,
+    now: datetime,
+    tolerance_pct: float,
+    extra_fee: float = 0.0,
+    vat_pct: float = 0.0,
+) -> bool:
+    """Is the current slot cheap enough to charge in although it is not planned?
+
+    Compares what is actually paid, fees and VAT included, with the average of
+    the planned slots. On the bare spot price a percentage means nothing near
+    zero and points the wrong way below it.
+
+    `schedule` is the plan's published schedule. False when nothing is planned
+    or the current time is outside the known prices.
+    """
+    if tolerance_pct <= 0 or not schedule:
+        return False
+
+    def paid(slot):
+        return (float(slot["price"]) + extra_fee) * (1 + vat_pct / 100.0)
+
+    planned = [paid(s) for s in schedule if s.get("active")]
+    if not planned:
+        return False
+    current = next(
+        (
+            s for s in schedule
+            if datetime.fromisoformat(s["start"]) <= now < datetime.fromisoformat(s["end"])
+        ),
+        None,
+    )
+    if current is None:
+        return False
+    average = sum(planned) / len(planned)
+    return paid(current) <= average + abs(average) * tolerance_pct / 100.0
+
+
 def window_with_departure_margin(
     calc_window: list, dept_dt: datetime, margin_minutes: float, slots_needed: int
 ) -> tuple[list, bool]:

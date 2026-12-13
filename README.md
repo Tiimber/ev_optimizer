@@ -77,6 +77,8 @@ During setup, you will map your existing Home Assistant entities:
     * **Finish charging close to departure:** When several price slots cost the same, use the later ones. Costs nothing and reduces the hours the pack spends sitting at a high state of charge.
     * **Charge in one unbroken block:** Charge in a single stretch rather than the cheapest scattered slots. Usually costs more; starts and stops the charger only once.
     * **Finish this many minutes before departure:** Plans the charge to be done ahead of departure, so time lost to load balancing (the charger throttled or paused while the house draws a lot) or leaving a little early does not leave the car short. Ignored for a session when there is not enough time to charge within the margin. 30–45 minutes is a sensible value if load balancing often limits your charger at night.
+    * **Catch up outside the plan, up to this much above the planned price:** Once house load has cost the session at least 5 minutes of charging, the car is also charged outside the planned slots whenever there has been room under the fuse for a minute and the price, fees included, is at most this many percent above the planned average. Stops at the same target. 0 (default) turns it off; 10 % is a sensible start.
+* **Replanning:** The plan is locked while a session runs, and recalculated when the car reports a new state of charge or after every 15 minutes of planned charging lost to house load. Charging slower than planned counts as partly lost, if a charger power or current sensor is configured.
 * **Calendar (Optional):** A Local Calendar entity to read for trip planning, or advanced recurring travel.
 
 ## Advanced Configuration Parameters

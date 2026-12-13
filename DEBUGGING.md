@@ -117,7 +117,8 @@ DEBUG STATE DUMP - Copy everything between the markers:
     "has_price_sensor": true,
     "contiguous_charging": false,
     "prefer_late_slots": false,
-    "departure_margin_minutes": 0.0
+    "departure_margin_minutes": 0.0,
+    "catch_up_price_percent": 0.0
   },
   "user_settings": {
     "target_soc": 80,
